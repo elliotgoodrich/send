@@ -132,6 +132,19 @@ The `SendStream` is an event emitter and will emit the following events:
 The `pipe` method is used to pipe the response into the Node.js HTTP response
 object, typically `send(req, path, options).pipe(res)`.
 
+#### .send(path, [stat])
+
+Transfer a filesystem path to the response assigned to the `SendStream`.
+Omitting `stat`, or passing `undefined`, opens the file and obtains metadata
+with `fstat` before sending it. This also applies to HEAD and conditional
+requests; the descriptor is closed without streaming if no body is needed.
+
+Explicitly supplying stats retains the legacy behavior: those stats determine
+the headers, and the pathname is opened only if a body is streamed.
+In that case, the read stream retains its usual `open`
+event, and callers remain responsible for consistency between the supplied
+stats and the file contents.
+
 ## Error-handling
 
 By default when no `error` listeners are present an automatic response will be

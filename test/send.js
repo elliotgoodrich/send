@@ -3,8 +3,10 @@ process.env.NO_DEPRECATION = 'send'
 
 var after = require('after')
 var assert = require('assert')
+var etag = require('etag')
 var fs = require('fs')
 var http = require('http')
+var os = require('os')
 var path = require('path')
 var request = require('supertest')
 var send = require('..')
@@ -187,9 +189,7 @@ describe('send(file).pipe(res)', function () {
       send(req, req.url, { root: 'test/fixtures' })
         .on('stream', function (stream) {
         // simulate file error
-          stream.on('open', function () {
-            stream.emit('error', new Error('boom!'))
-          })
+          stream.destroy(new Error('boom!'))
         })
         .pipe(res)
     })
@@ -822,6 +822,330 @@ describe('send(file).pipe(res)', function () {
         .set('Range', 'bytes=5-9')
         .expect('Content-Range', 'bytes */3')
         .expect(416, done)
+    })
+  })
+
+  describe('descriptor metadata', function () {
+    var directory
+    var filename
+    var original
+    var opened
+    var beforeOpen
+    var afterStat
+    var statCalls
+
+    beforeEach(function () {
+      directory = fs.mkdtempSync(path.join(os.tmpdir(), 'send-descriptor-'))
+      filename = path.join(directory, 'file.txt')
+      write('original', new Date('2020-01-01T00:00:00Z'))
+      original = { open: fs.open, close: fs.close, fstat: fs.fstat, read: fs.read, createReadStream: fs.createReadStream }
+      opened = []
+      statCalls = 0
+      beforeOpen = afterStat = undefined
+
+      fs.open = function () {
+        var args = Array.prototype.slice.call(arguments)
+        var callback = args[args.length - 1]
+        if (beforeOpen) beforeOpen()
+        args[args.length - 1] = function (err, fd) {
+          if (!err) {
+            var entry = { fd: fd, closes: 0 }
+            entry.closed = new Promise(function (resolve) { entry.resolve = resolve })
+            opened.push(entry)
+          }
+          callback(err, fd)
+        }
+        original.open.apply(fs, args)
+      }
+
+      fs.fstat = function (fd, callback) {
+        statCalls++
+        original.fstat(fd, function (err, stat) {
+          if (afterStat) return afterStat(err, stat, callback)
+          callback(err, stat)
+        })
+      }
+
+      fs.close = function (fd, callback) {
+        var entry = opened.filter(function (entry) { return entry.fd === fd }).pop()
+        if (entry) entry.closes++
+        original.close(fd, function (err) {
+          if (entry) entry.resolve(err)
+          callback(err)
+        })
+      }
+    })
+
+    afterEach(async function () {
+      var timer
+      try {
+        // Wait for actual close callbacks, not an arbitrary delay after the response.
+        var errors = await Promise.race([
+          Promise.all(opened.map(function (entry) { return entry.closed })),
+          new Promise(function (resolve, reject) {
+            timer = setTimeout(function () { reject(new Error('descriptor was not closed')) }, 1000)
+          })
+        ])
+        for (const err of errors) {
+          assert.ifError(err)
+        }
+        for (const entry of opened) {
+          assert.strictEqual(entry.closes, 1, 'descriptor must be closed exactly once')
+          assert.throws(function () { fs.fstatSync(entry.fd) }, { code: 'EBADF' })
+        }
+      } finally {
+        clearTimeout(timer)
+        for (const key of Object.keys(original)) {
+          fs[key] = original[key]
+        }
+        for (const entry of opened) {
+          if (!entry.closes) fs.closeSync(entry.fd)
+        }
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
+    })
+
+    function write (body, date) {
+      fs.writeFileSync(filename, body)
+      fs.utimesSync(filename, date, date)
+      return fs.statSync(filename)
+    }
+
+    function server (options, setup) {
+      return http.createServer(function (req, res) {
+        var stream = send(req, req.url, Object.assign({ root: directory }, options))
+        if (setup) setup(stream, req, res)
+        stream.pipe(res)
+      })
+    }
+
+    function modifyFileBeforeOpen () {
+      beforeOpen = function () { write('modified content', new Date('2024-01-01T00:00:00Z')) }
+    }
+
+    describe('pathname races', function () {
+      for (const route of ['file', 'extension', 'index']) {
+        it('should use metadata after the file changes before open for ' + route, async function () {
+          var options = {}
+          var url = '/file.txt'
+          if (route === 'extension') {
+            options.extensions = ['txt']
+            url = '/file'
+          } else if (route === 'index') {
+            options.index = ['file.txt']
+            url = '/'
+          }
+          modifyFileBeforeOpen()
+          var events = []
+          await request(server(options, function (stream) {
+            stream.on('file', function (path, stat) { events.push(['file', stat.size]) })
+            stream.on('headers', function (res, path, stat) { events.push(['headers', stat.size]) })
+            stream.on('stream', function () { events.push(['stream']) })
+          })).get(url)
+            .expect(200, 'modified content')
+            .expect('Content-Length', '16')
+            .expect('Last-Modified', 'Mon, 01 Jan 2024 00:00:00 GMT')
+            .expect(function (res) { assert.strictEqual(res.headers.etag, etag(fs.statSync(filename))) })
+          assert.deepStrictEqual(events, [['file', 8], ['headers', 16], ['stream']])
+          assert.strictEqual(opened.length, 1)
+        })
+      }
+
+      it('should stream the opened file when the pathname is replaced in headers', async function () {
+        var stat = fs.statSync(filename)
+        var app = server({}, function (stream) {
+          stream.on('headers', function () {
+            fs.renameSync(filename, filename + '.old')
+            write('replaced', new Date('2024-01-01T00:00:00Z'))
+          })
+        })
+        await request(app).get('/file.txt')
+          .expect(200, 'original')
+          .expect('Content-Length', '8')
+          .expect('ETag', etag(stat))
+          .expect('Last-Modified', stat.mtime.toUTCString())
+        assert.strictEqual(opened.length, 1)
+      })
+
+      it('should calculate ranges from metadata after the file changes before open', async function () {
+        modifyFileBeforeOpen()
+        await request(server()).get('/file.txt').set('Range', 'bytes=9-15')
+          .expect(206, 'content').expect('Content-Range', 'bytes 9-15/16').expect('Content-Length', '7')
+      })
+
+      it('should check freshness against metadata after the file changes before open', async function () {
+        var oldTag = etag(fs.statSync(filename))
+        modifyFileBeforeOpen()
+        await request(server()).get('/file.txt').set('If-None-Match', oldTag)
+          .expect(200, 'modified content')
+      })
+    })
+
+    describe('HEAD requests', function () {
+      it('should use metadata after the file changes before open without creating a read stream', async function () {
+        modifyFileBeforeOpen()
+        await request(server({}, function (stream) {
+          stream.on('stream', function () { assert.fail('HEAD must not create a read stream') })
+        })).head('/file.txt')
+          .expect(200)
+          .expect('Content-Length', '16')
+          .expect('Last-Modified', 'Mon, 01 Jan 2024 00:00:00 GMT')
+          .expect(function (res) { assert.strictEqual(res.headers.etag, etag(fs.statSync(filename))) })
+          .expect(shouldNotHaveBody())
+        assert.strictEqual(opened.length, 1)
+      })
+
+      it('should close the descriptor for a fresh conditional response', async function () {
+        await request(server()).get('/file.txt').set('If-None-Match', '*').expect(304)
+        assert.strictEqual(opened.length, 1)
+      })
+    })
+
+    describe('send(path, stat) compatibility', function () {
+      for (const mode of ['omitted', 'explicit']) {
+        it('should support ' + mode + ' stats', async function () {
+          var stat = fs.statSync(filename)
+          var opens = 0
+          var ready = 0
+          var ends = []
+          var app = http.createServer(function (req, res) {
+            var stream = send(req, '/file.txt')
+            stream.res = res
+            stream.on('end', function () { ends.push('send') })
+            stream.on('stream', function (readStream) {
+              readStream.on('end', function () { ends.push('read') })
+              readStream.on('open', function () { opens++ })
+              readStream.on('ready', function () { ready++ })
+              if (mode !== 'explicit') {
+                assert.strictEqual(typeof readStream.fd, 'number')
+                assert.strictEqual(readStream.pending, false)
+                assert.strictEqual(readStream.path, undefined)
+              }
+            })
+            if (mode === 'omitted') stream.send(filename)
+            else stream.send(filename, stat)
+          })
+          modifyFileBeforeOpen()
+          await request(app).get('/')
+            .expect(200, mode === 'explicit' ? 'modified' : 'modified content')
+            .expect('Content-Length', mode === 'explicit' ? '8' : '16')
+            .expect(function (res) {
+              assert.strictEqual(res.headers.etag, etag(mode === 'explicit' ? stat : fs.statSync(filename)))
+            })
+          assert.strictEqual(opens, mode === 'explicit' ? 1 : 0)
+          assert.strictEqual(ready, mode === 'explicit' ? 1 : 0)
+          assert.strictEqual(statCalls, mode === 'explicit' ? 0 : 1)
+          assert.deepStrictEqual(ends, ['read', 'send'])
+        })
+      }
+    })
+
+    describe('descriptor cleanup', function () {
+      for (const method of ['end', 'destroy']) {
+        it('should close when res.' + method + ' immediately precedes the fstat callback', async function () {
+          var app = server({}, function (stream, req, res) {
+            function finish (resume) {
+              res[method]()
+              assert.strictEqual(res.destroyed, method === 'destroy')
+              assert.strictEqual(res.writableEnded, method === 'end')
+              resume()
+            }
+            afterStat = function (err, stat, callback) { finish(function () { callback(err, stat) }) }
+            stream.on('headers', function () { assert.fail('finished response must not receive headers') })
+          })
+          if (method === 'end') {
+            await request(app).get('/file.txt').expect(200, '')
+          } else {
+            await new Promise(function (resolve, reject) {
+              request(app).get('/file.txt').end(function (err) {
+                if (!err) return reject(new Error('expected disconnect'))
+                resolve()
+              })
+            })
+          }
+          assert.strictEqual(opened.length, 1)
+        })
+      }
+
+      it('should close without waiting for a custom error handler to finish the response', async function () {
+        await request(server({}, function (stream, req, res) {
+          stream.on('error', function (err) {
+            opened[0].closed.then(function () {
+              res.statusCode = err.status
+              res.end()
+            })
+          })
+        })).get('/file.txt').set('Range', 'bytes=99-').expect(416)
+      })
+
+      it('should close after fstat fails', async function () {
+        afterStat = function (err, stat, callback) { callback(err || new Error('fstat failed')) }
+        await request(server()).get('/file.txt').expect(500)
+        assert.strictEqual(opened.length, 1)
+      })
+
+      for (const phase of ['constructor', 'stream']) {
+        it('should close when ' + phase + ' throws', async function () {
+          var failure = new Error('test exception')
+          var app = server({}, function (stream, req, res) {
+            // Catch at the injected callback boundary, after send has unwound.
+            afterStat = function (err, stat, callback) {
+              assert.ifError(err)
+              assert.throws(function () { callback(null, stat) }, function (err) { return err === failure })
+              res.statusCode = 500
+              res.setHeader('Content-Length', '0')
+              res.end()
+            }
+            if (phase === 'constructor') {
+              fs.createReadStream = function () { throw failure }
+            } else {
+              stream.on(phase, function () { throw failure })
+            }
+          })
+          await request(app).get('/file.txt').expect(500)
+          assert.strictEqual(opened.length, 1)
+        })
+      }
+
+      it('should close when the opened file becomes a directory', async function () {
+        // Simulate fstat of a directory on platforms where opening directories fails.
+        afterStat = function (err, stat, callback) { callback(err, fs.statSync(directory)) }
+        await request(server()).get('/file.txt').expect(404)
+        assert.strictEqual(opened.length, 1)
+      })
+
+      it('should close when a headers listener ends the response', async function () {
+        await request(server({ acceptRanges: false, cacheControl: false, etag: false, lastModified: false }, function (stream) {
+          stream.on('headers', function (res) { res.end() })
+        })).get('/file.txt').expect(200)
+      })
+
+      it('should wait for a pending read before closing after disconnect', async function () {
+        var released
+        var reached = new Promise(function (resolve) { released = resolve })
+        var app = server({}, function (stream, req, res) {
+          fs.read = function (fd, buffer, offset, length, position, callback) {
+            original.read(fd, buffer, offset, length, position, function (err, bytesRead, data) {
+              res.on('close', function () {
+                setImmediate(function () {
+                  assert.strictEqual(opened[0].closes, 0)
+                  callback(err, bytesRead, data)
+                  released()
+                })
+              })
+              res.destroy()
+            })
+          }
+        })
+        await new Promise(function (resolve, reject) {
+          request(app).get('/file.txt').end(function (err) {
+            if (!err) return reject(new Error('expected disconnect'))
+            resolve()
+          })
+        })
+        await reached
+        assert.strictEqual(opened.length, 1)
+      })
     })
   })
 })

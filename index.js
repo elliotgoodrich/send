@@ -305,13 +305,23 @@ SendStream.prototype.isCachable = function isCachable () {
 }
 
 /**
- * Handle stat() error.
+ * Handle file system error.
  *
  * @param {Error} error
  * @private
  */
 
 SendStream.prototype.onStatError = function onStatError (error) {
+  var res = this.res
+
+  // A read or close can fail after the response has already finished.
+  if (!hasListeners(this, 'error') &&
+      (res.headersSent || res.destroyed)) {
+    debug('file error after response started: %s', error)
+    res.destroy()
+    return
+  }
+
   switch (error.code) {
     case 'ENAMETOOLONG':
     case 'ENOENT':
@@ -488,10 +498,63 @@ SendStream.prototype.pipe = function pipe (res) {
  * Transfer `path`.
  *
  * @param {String} path
+ * @param {Object} [stat]
  * @api public
  */
 
 SendStream.prototype.send = function send (path, stat) {
+  if (stat === undefined) return this.open(path)
+
+  return this.sendContents(path, stat)
+}
+
+/**
+ * Open `path` and transfer from the same descriptor used for metadata.
+ *
+ * @param {String} path
+ * @api private
+ */
+
+SendStream.prototype.open = function open (path) {
+  var self = this
+  var res = this.res
+
+  fs.open(path, 'r', function onopen (err, fd) {
+    if (err) {
+      if (!res.destroyed && !res.writableEnded) self.onStatError(err)
+      return
+    }
+
+    fs.fstat(fd, function onstat (err, stat) {
+      var file = { fd: fd }
+
+      try {
+        if (res.destroyed || res.writableEnded) return
+        if (err) return self.onStatError(err)
+        if (stat.isDirectory()) return self.error(404)
+
+        self.sendContents(path, stat, file)
+      } finally {
+        // The read stream takes ownership only when it is created.
+        if (file.fd !== null) {
+          file.fd = null
+          fs.close(fd, function onclose () {})
+        }
+      }
+    })
+  })
+}
+
+/**
+ * Transfer `path` using `stat` and an optional open file.
+ *
+ * @param {String} path
+ * @param {Object} stat
+ * @param {Object} [file]
+ * @api private
+ */
+
+SendStream.prototype.sendContents = function sendContents (path, stat, file) {
   var len = stat.size
   var options = this.options
   var opts = {}
@@ -510,6 +573,8 @@ SendStream.prototype.send = function send (path, stat) {
 
   // set header fields
   this.setHeader(path, stat)
+
+  if (file && (res.destroyed || res.writableEnded)) return
 
   // set content-type
   this.type(path)
@@ -583,6 +648,11 @@ SendStream.prototype.send = function send (path, stat) {
   opts.start = offset
   opts.end = Math.max(offset, offset + len - 1)
 
+  if (file) {
+    opts.fd = file.fd
+    opts.autoClose = true
+  }
+
   // content-length
   res.setHeader('Content-Length', len)
 
@@ -592,7 +662,7 @@ SendStream.prototype.send = function send (path, stat) {
     return
   }
 
-  this.stream(path, opts)
+  this.stream(path, opts, file)
 }
 
 /**
@@ -616,7 +686,7 @@ SendStream.prototype.sendFile = function sendFile (path) {
     if (stat.isDirectory()) return self.redirect(path)
     if (pathEndsWithSep) return self.error(404)
     self.emit('file', path, stat)
-    self.send(path, stat)
+    self.send(path)
   })
 
   function next (err) {
@@ -633,7 +703,7 @@ SendStream.prototype.sendFile = function sendFile (path) {
       if (err) return next(err)
       if (stat.isDirectory()) return next()
       self.emit('file', p, stat)
-      self.send(p, stat)
+      self.send(p)
     })
   }
 }
@@ -661,7 +731,7 @@ SendStream.prototype.sendIndex = function sendIndex (path) {
       if (err) return next(err)
       if (stat.isDirectory()) return next()
       self.emit('file', p, stat)
-      self.send(p, stat)
+      self.send(p)
     })
   }
 
@@ -673,17 +743,17 @@ SendStream.prototype.sendIndex = function sendIndex (path) {
  *
  * @param {String} path
  * @param {Object} options
+ * @param {Object} [file]
  * @api private
  */
 
-SendStream.prototype.stream = function stream (path, options) {
+SendStream.prototype.stream = function stream (path, options, file) {
   var self = this
   var res = this.res
 
   // pipe
   var stream = fs.createReadStream(path, options)
-  this.emit('stream', stream)
-  stream.pipe(res)
+  if (file) file.fd = null
 
   // cleanup
   function cleanup () {
@@ -701,6 +771,14 @@ SendStream.prototype.stream = function stream (path, options) {
     // error
     self.onStatError(err)
   })
+
+  try {
+    this.emit('stream', stream)
+    stream.pipe(res)
+  } catch (err) {
+    cleanup()
+    throw err
+  }
 
   // end
   stream.on('end', function onend () {
